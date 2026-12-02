@@ -49,9 +49,11 @@ from __future__ import annotations
 import hashlib
 from typing import List, Optional
 
+
 def _popcount(n: int) -> int:
     """Return the number of set bits in n."""
     return bin(n).count('1')
+
 
 def _countr_one(n: int) -> int:
     """Return the count of trailing one bits in n."""
@@ -62,6 +64,7 @@ def _countr_one(n: int) -> int:
         count += 1
         n >>= 1
     return count
+
 
 def _countr_zero(n: int) -> int:
     """
@@ -77,6 +80,7 @@ def _countr_zero(n: int) -> int:
         n >>= 1
     return count
 
+
 def _bit_width(n: int) -> int:
     """
     Return the number of bits needed to represent n.
@@ -85,6 +89,7 @@ def _bit_width(n: int) -> int:
     """
     return n.bit_length()
 
+
 def _sha256d(left: bytes, right: bytes) -> bytes:
     """
     Compute SHA256d of concatenated inputs.
@@ -92,6 +97,73 @@ def _sha256d(left: bytes, right: bytes) -> bytes:
     This is the standard Bitcoin merged node hash: SHA256(SHA256(left || right)).
     """
     return hashlib.sha256(hashlib.sha256(left + right).digest()).digest()
+
+
+def leaf_hash(header: bytes) -> bytes:
+    """
+    Compute the leaf hash for an 80-byte block header: sha256d(header).
+
+    The display-order hex of the result equals the block hash.
+
+    Raises:
+        ValueError: If header is not exactly 80 bytes.
+    """
+    if not isinstance(header, (bytes, bytearray)) or len(header) != 80:
+        raise ValueError("header must be 80 bytes")
+    return hashlib.sha256(hashlib.sha256(bytes(header)).digest()).digest()
+
+
+def verify_proof_to_root_for_count(  # noqa: C901
+    leaf_count: int,
+    trusted_root: bytes,
+    leaf_index: int,
+    leaf: bytes,
+    siblings: List[bytes]
+) -> bool:
+    """
+    Verify a proof-to-root against an explicit leaf count and trusted root.
+
+    Same algorithm as MMRAccumulator.verify_proof_to_root, but the
+    commitment is a (leaf_count, root) pair instead of accumulator state.
+    Applies both CVE-2012-2459 guards: left-sibling duplicates are
+    rejected, and at the right edge of an odd-width level the right
+    sibling must be a bagging duplicate of the current hash.
+    """
+    if not isinstance(trusted_root, (bytes, bytearray)) or len(trusted_root) != 32:
+        return False
+    if not isinstance(leaf, (bytes, bytearray)) or len(leaf) != 32:
+        return False
+    for sibling in siblings:
+        if not isinstance(sibling, (bytes, bytearray)) or len(sibling) != 32:
+            return False
+
+    if leaf_count <= 0 or leaf_index < 0 or leaf_index >= leaf_count:
+        return False
+
+    if leaf_count == 1:
+        return len(siblings) == 0 and leaf == trusted_root
+
+    if len(siblings) != _bit_width(leaf_count - 1):
+        return False
+
+    current = leaf
+    idx = leaf_index
+    width = leaf_count
+
+    for sibling in siblings:
+        if idx & 1:
+            if sibling == current:
+                return False
+            current = _sha256d(sibling, current)
+        else:
+            if idx == width - 1 and sibling != current:
+                return False
+            current = _sha256d(current, sibling)
+        idx >>= 1
+        width = (width >> 1) + (width & 1)
+
+    return current == trusted_root
+
 
 class MMRAccumulator:
     """
@@ -318,6 +390,14 @@ class MMRAccumulator:
         is always bit_width(leaf_count - 1), which equals the height of
         the bagged tree. The proof is empty only when leaf_count == 1.
 
+        Applies both CVE-2012-2459 guards: left-sibling duplicates are
+        rejected (forged phantom positions), and at the right edge of an
+        odd-width level the right sibling must be a bagging duplicate of
+        the current hash (rejects truncated-count and malformed-padding
+        proofs before any root comparison). Delegates to
+        verify_proof_to_root_for_count with the accumulator's own count
+        and root.
+
         Args:
             leaf_index: Zero-based position of the leaf being proven.
             leaf: The 32-byte leaf hash being proven.
@@ -327,47 +407,12 @@ class MMRAccumulator:
             True if the computed path matches get_root().
             False if inputs are malformed or proof is invalid.
         """
-        # Input validation.
-        if not isinstance(leaf, (bytes, bytearray)) or len(leaf) != 32:
-            return False
-        for sibling in siblings:
-            if not isinstance(sibling, (bytes, bytearray)) or len(sibling) != 32:
-                return False
-
-        # Malformed proof check.
-        if leaf_index < 0 or leaf_index >= self._leaf_count:
-            return False
-
-        # Malformed proof check && trivial verification if well formed.
-        if self._leaf_count == 1:
-            return len(siblings) == 0 and leaf == self._peaks[0]
-
-        # Malformed proof check.
-        expected_length = _bit_width(self._leaf_count - 1)
-        if len(siblings) != expected_length:
-            return False
-
-        # Compute path to root with CVE-2012-2459 protection.
-        # The attack exploits bagging ambiguity: multiple MMR states can produce
-        # the same root, allowing forged proofs for phantom positions. We detect
-        # this by rejecting left-sibling duplicates, which only occur in forged
-        # proofs (legitimate duplicates from bagging appear as right siblings).
-        current = leaf
-        idx = leaf_index
-
-        for sibling in siblings:
-            if (idx & 1) and sibling == current:
-                return False
-            if idx & 1:
-                current = _sha256d(sibling, current)
-            else:
-                current = _sha256d(current, sibling)
-            idx >>= 1
-
-        return current == self.get_root()
+        return verify_proof_to_root_for_count(
+            self._leaf_count, self.get_root(), leaf_index, leaf, siblings
+        )
 
     @classmethod
-    def bootstrap_from_proof(
+    def bootstrap_from_proof(  # noqa: C901
         cls,
         leaf_count: int,
         last_leaf: bytes,
@@ -379,6 +424,17 @@ class MMRAccumulator:
         The proof contains all MMR peaks as siblings along the path,
         interleaved with duplicates from the bagging process. This allows
         a client to bootstrap from just the last leaf and its proof.
+
+        The proof MUST be for the last leaf (index leaf_count - 1); on
+        that path every right sibling is a bagging duplicate. Both
+        CVE-2012-2459 guards are enforced along the whole path, since
+        leaf_count is untrusted: left siblings must differ from the
+        computed hash, and right siblings must equal it. Do not use this
+        as a general proof verifier; use verify_proof_to_root for
+        arbitrary leaves.
+
+        The caller MUST compare get_root() of the result against a
+        trusted root before adopting the state.
 
         Args:
             leaf_count: Total number of leaves in the MMR.
@@ -438,15 +494,20 @@ class MMRAccumulator:
 
             # Advance through proof to reach peak height.
             while current_height < peak_height:
+                if proof_idx >= len(siblings):
+                    return None
                 sibling = siblings[proof_idx]
 
-                # CVE-2012-2459 (proof-to-peak segment).
-                if (idx & 1) and sibling == computed:
-                    return None
-
+                # CVE-2012-2459: left siblings must differ; right siblings
+                # on the last-leaf path are bagging duplicates and must
+                # equal computed.
                 if idx & 1:
+                    if sibling == computed:
+                        return None
                     computed = _sha256d(sibling, computed)
                 else:
+                    if sibling != computed:
+                        return None
                     computed = _sha256d(computed, sibling)
                 idx >>= 1
                 proof_idx += 1
@@ -461,13 +522,14 @@ class MMRAccumulator:
                 # Next sibling in proof is this peak.
                 peaks[peak_idx] = bytes(siblings[proof_idx])
 
-                # CVE-2012-2459 (proof-to-root segment).
-                if (idx & 1) and siblings[proof_idx] == computed:
-                    return None
-
+                # CVE-2012-2459 (proof-to-root segment), same guards.
                 if idx & 1:
+                    if siblings[proof_idx] == computed:
+                        return None
                     computed = _sha256d(siblings[proof_idx], computed)
                 else:
+                    if siblings[proof_idx] != computed:
+                        return None
                     computed = _sha256d(computed, siblings[proof_idx])
                 idx >>= 1
                 proof_idx += 1
@@ -477,6 +539,11 @@ class MMRAccumulator:
                 peaks[peak_idx] = computed
 
             remaining &= remaining - 1
+
+        # Defensive: exact-length pre-check makes this unreachable, but
+        # mirror the reference implementation's final consumption check.
+        if proof_idx != len(siblings):
+            return None
 
         return cls(leaf_count, peaks)  # type: ignore[arg-type]
 
@@ -520,7 +587,7 @@ class MMRAccumulator:
         if len(data) != expected_length:
             raise ValueError(f"expected {expected_length} bytes, got {len(data)}")
 
-        peaks = [data[8 + 32 * i : 8 + 32 * (i + 1)] for i in range(peak_count)]
+        peaks = [data[8 + 32 * i: 8 + 32 * (i + 1)] for i in range(peak_count)]
         return cls(leaf_count, peaks)
 
     def __eq__(self, other: object) -> bool:

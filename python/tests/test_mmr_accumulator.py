@@ -51,11 +51,14 @@ import pytest
 from pathlib import Path
 from typing import List
 
-from mmr_accumulator import MMRAccumulator
+from mmr_accumulator import (
+    MMRAccumulator, leaf_hash, verify_proof_to_root_for_count,
+)
 
 # ============================================================================
 # Helpers
 # ============================================================================
+
 
 def _bit_width(n: int) -> int:
     """
@@ -69,33 +72,43 @@ def _bit_width(n: int) -> int:
 # Test Vector Loading
 # ============================================================================
 
+
 VECTORS_PATH = Path(__file__).parent.parent.parent / "test_vectors" / "mmr_test_vectors.json"
 
 ZERO_HASH = bytes(32)
+
 
 def hex_to_hash_reversed(hex_str: str) -> bytes:
     """Convert a hex string to bytes, reversing for Bitcoin's internal byte order."""
     return bytes.fromhex(hex_str)[::-1]
 
+
 def hash_to_hex_reversed(hash_bytes: bytes) -> str:
     """Convert bytes to hex string, reversing for Bitcoin's display order."""
     return hash_bytes[::-1].hex()
 
+
 @pytest.fixture(scope="module")
 def vectors():
-    """Load test vectors from JSON file."""
+    """Load test vectors; reject unknown format versions (spec MUST)."""
     with open(VECTORS_PATH) as f:
-        return json.load(f)
+        v = json.load(f)
+    if v.get("version") != 1:
+        raise ValueError(f"unknown vector format version {v.get('version')}")
+    return v
+
 
 @pytest.fixture(scope="module")
 def hashes(vectors) -> List[bytes]:
     """Get the first 16 header hashes from test vectors."""
     return [hex_to_hash_reversed(h) for h in vectors["header_segments"]["first_16"]["header_hashes"]]
 
+
 @pytest.fixture(scope="module")
 def forged_hashes(vectors) -> List[bytes]:
     """Get the forged 16 header hashes from test vectors."""
     return [hex_to_hash_reversed(h) for h in vectors["header_segments"]["first_16_forged"]["header_hashes"]]
+
 
 def build_accumulator(leaves: List[bytes]) -> MMRAccumulator:
     """Build an accumulator from a list of leaf hashes."""
@@ -107,6 +120,7 @@ def build_accumulator(leaves: List[bytes]) -> MMRAccumulator:
 # ============================================================================
 # Tests
 # ============================================================================
+
 
 class TestAccumulatorEmpty:
     """Tests for empty accumulator behavior."""
@@ -125,6 +139,7 @@ class TestAccumulatorEmpty:
         acc = MMRAccumulator()
         assert acc.verify_proof_to_peak(0, ZERO_HASH, []) is False
         assert acc.verify_proof_to_root(0, ZERO_HASH, []) is False
+
 
 class TestSingleLeaf:
     """Tests for single leaf accumulator."""
@@ -150,6 +165,7 @@ class TestSingleLeaf:
         # Proof to root: empty (single leaf is root)
         assert acc.verify_proof_to_root(0, hashes[0], []) is True
 
+
 class TestRootMatchesMerkle:
     """Tests that MMR root matches Bitcoin merkle root."""
 
@@ -170,6 +186,7 @@ class TestRootMatchesMerkle:
                 f"expected {block['merkleroot']}"
             )
 
+
 class TestRootIsPeakPowerOfTwo:
     """Tests for power-of-two leaf counts."""
 
@@ -187,6 +204,7 @@ class TestRootIsPeakPowerOfTwo:
         assert len(acc.peaks) == 1
         assert acc.peaks[0] == acc.get_root()
         assert acc.peaks[0] == expected_root
+
 
 class TestTwoPeaks:
     """Tests for two peaks (10 leaves)."""
@@ -218,6 +236,7 @@ class TestTwoPeaks:
         # Verify final root matches expected
         assert root10 == expected_root
 
+
 class TestRewind:
     """Tests for rewind pattern via extend from past state."""
 
@@ -244,6 +263,7 @@ class TestRewind:
         # Verify peaks match
         assert len(acc9.peaks) == 2  # 9 = b1001: 2 peaks
         assert len(acc11.peaks) == 3  # 11 = b1011: 3 peaks
+
 
 class TestProofToRoot:
     """Tests for proof-to-root verification."""
@@ -283,6 +303,7 @@ class TestProofToRoot:
                 bad_proof[0] = ZERO_HASH
                 assert acc.verify_proof_to_root(tv["height"], hashes[tv["height"]], bad_proof) is False, \
                     f"{key}: bad proof should fail"
+
 
 class TestProofToPeak:
     """Tests for proof-to-peak verification."""
@@ -336,6 +357,7 @@ class TestProofToPeak:
                 assert acc.verify_proof_to_peak(tv["height"], hashes[tv["height"]], bad_proof) is False, \
                     f"{key}: bad peak proof should fail"
 
+
 class TestBootstrapFromLastLeaf:
     """Tests for bootstrapping from last leaf proof."""
 
@@ -367,6 +389,7 @@ class TestBootstrapFromLastLeaf:
         acc.extend(hashes[12])
         assert acc.leaf_count == 13
         assert acc.get_root() == hex_to_hash_reversed(tv_12_12["root"])
+
 
 class TestBootstrapFromProof:
     """Tests for bootstrap_from_proof."""
@@ -404,6 +427,7 @@ class TestBootstrapFromProof:
                 ref_acc.extend(hashes[leaf_count])
                 bootstrapped.extend(hashes[leaf_count])
                 assert bootstrapped == ref_acc, f"{key}: extended state mismatch"
+
 
 class TestBootstrapFromProofEdgeCases:
     """Tests for bootstrap_from_proof edge cases."""
@@ -446,16 +470,6 @@ class TestBootstrapFromProofEdgeCases:
         long_proof = branch + [ZERO_HASH]
         assert MMRAccumulator.bootstrap_from_proof(11, hashes[10], long_proof) is None
 
-    def test_power_of_two(self, hashes):
-        """Should handle power of two (8 leaves)."""
-        acc8 = build_accumulator(hashes[:8])
-        assert acc8.leaf_count == 8
-        assert acc8.peak_count == 1
-
-        # The proof for last leaf (index 7) in 8-leaf tree needs 3 siblings
-        # Since we can't generate proofs without server MMR, we verify the structure
-        assert len(acc8.peaks) == 1
-        assert acc8.peaks[0] == acc8.get_root()
 
 class TestAccumulatorClear:
     """Tests for accumulator clear."""
@@ -479,6 +493,7 @@ class TestAccumulatorClear:
         assert acc.leaf_count == 1
         assert acc.get_root() == hashes[0]
 
+
 class TestVerifyProofOutOfBounds:
     """Tests for out of bounds leaf index."""
 
@@ -492,6 +507,7 @@ class TestVerifyProofOutOfBounds:
         assert acc.verify_proof_to_root(1000, hashes[0], []) is False
         assert acc.verify_proof_to_peak(18446744073709551615, hashes[0], []) is False
         assert acc.verify_proof_to_root(18446744073709551615, hashes[0], []) is False
+
 
 class TestVerifyProofWrongSiblingCount:
     """Tests for wrong sibling count."""
@@ -519,6 +535,7 @@ class TestVerifyProofWrongSiblingCount:
         assert acc.verify_proof_to_peak(0, hashes[0], []) is False
         assert acc.verify_proof_to_root(0, hashes[0], []) is False
 
+
 class TestCVE_2012_2459:
     """Tests for CVE-2012-2459 duplicate subtree attack."""
 
@@ -526,11 +543,13 @@ class TestCVE_2012_2459:
         """Should demonstrate and defend against CVE-2012-2459 attack."""
         cve = vectors["cve_2012_2459"]
         expected_root = hex_to_hash_reversed(cve["root"])
+        real_n = cve["real_leaf_count"]
+        forged_n = cve["forged_leaf_count"]
 
         assert len(hashes) == 16
         assert len(forged_hashes) == 16
-        assert cve["real_leaf_count"] == 11
-        assert cve["forged_leaf_count"] == 16
+        assert real_n == 11
+        assert forged_n == 16
 
         # Verify forged hashes match expected duplicates
         for mapping in cve["forged_proof_mappings"]:
@@ -541,9 +560,9 @@ class TestCVE_2012_2459:
         # Setup
         # =========================================================================
 
-        acc11 = build_accumulator(hashes[:11])
-        acc16 = build_accumulator(hashes[:16])
-        acc_forged16 = build_accumulator(forged_hashes[:16])
+        acc11 = build_accumulator(hashes[:real_n])
+        acc16 = build_accumulator(hashes[:forged_n])
+        acc_forged16 = build_accumulator(forged_hashes[:forged_n])
 
         # Core attack premise: same root for different leaf counts
         assert acc11.get_root() == expected_root
@@ -564,16 +583,23 @@ class TestCVE_2012_2459:
                 forged_proof
             ) is False, f"forged proof for index {mapping['forged_index']} should be rejected"
 
-            # Legitimate proof for real index should pass
-            real_tv = vectors["electrum_proofs"][mapping["proof_key"]]
-            real_proof = [hex_to_hash_reversed(h) for h in real_tv["branch"]]
-            real_acc = build_accumulator(hashes[:real_tv["cp_height"] + 1])
+            # Rejection must come from the CVE guard itself: verify against
+            # the forged leaf count + shared CVE root, where root comparison
+            # alone would accept.
+            assert verify_proof_to_root_for_count(
+                forged_n, expected_root,
+                mapping["forged_index"],
+                forged_hashes[mapping["forged_index"]],
+                forged_proof
+            ) is False, f"forged index {mapping['forged_index']} vs CVE root"
 
+            # Legitimate proof for real index should pass
+            real_acc = build_accumulator(hashes[:tv["cp_height"] + 1])
             assert real_acc.verify_proof_to_root(
-                real_tv["height"],
-                hashes[real_tv["height"]],
-                real_proof
-            ) is True, f"real proof for index {real_tv['height']} should pass"
+                tv["height"],
+                hashes[tv["height"]],
+                forged_proof
+            ) is True, f"real proof for index {tv['height']} should pass"
 
         # =========================================================================
         # Test 2: verify_proof_to_peak behavior
@@ -594,21 +620,24 @@ class TestCVE_2012_2459:
         tv_10_10 = vectors["electrum_proofs"]["proof_10_10"]
         proof_10_in_11 = [hex_to_hash_reversed(h) for h in tv_10_10["branch"]]
 
-        bootstrap_11 = MMRAccumulator.bootstrap_from_proof(11, hashes[10], proof_10_in_11)
+        bootstrap_11 = MMRAccumulator.bootstrap_from_proof(
+            real_n, hashes[real_n - 1], proof_10_in_11)
         assert bootstrap_11 is not None
         assert bootstrap_11 == acc11
 
         # Same proof used as forged proof for index 15 in 16-leaf tree should be rejected
         # because forged_hashes[15] == hashes[10] (the duplicate)
-        bootstrap_forged = MMRAccumulator.bootstrap_from_proof(16, forged_hashes[15], proof_10_in_11)
+        bootstrap_forged = MMRAccumulator.bootstrap_from_proof(forged_n, forged_hashes[forged_n - 1], proof_10_in_11)
         assert bootstrap_forged is None, "forged bootstrap should be rejected"
 
         # Real proof for leaf 15 in real 16-leaf tree should work
         tv_15_15 = vectors["electrum_proofs"]["proof_15_15"]
         proof_15_real = [hex_to_hash_reversed(h) for h in tv_15_15["branch"]]
-        bootstrap_16 = MMRAccumulator.bootstrap_from_proof(16, hashes[15], proof_15_real)
+        bootstrap_16 = MMRAccumulator.bootstrap_from_proof(
+            forged_n, hashes[forged_n - 1], proof_15_real)
         assert bootstrap_16 is not None
         assert bootstrap_16 == acc16
+
 
 class TestInputValidation:
     """Tests for input validation."""
@@ -649,6 +678,7 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="32 bytes"):
             acc.extend(bytes(31))
 
+
 class TestNegativeLeafIndex:
     """Tests for negative leaf index."""
 
@@ -657,6 +687,7 @@ class TestNegativeLeafIndex:
         acc = build_accumulator(hashes[:8])
         assert acc.verify_proof_to_peak(-1, hashes[0], []) is False
         assert acc.verify_proof_to_root(-1, hashes[0], []) is False
+
 
 class TestSerialization:
     """Tests for serialization/deserialization."""
@@ -691,6 +722,7 @@ class TestSerialization:
         with pytest.raises(ValueError, match="expected"):
             MMRAccumulator.deserialize(data)
 
+
 class TestEquality:
     """Tests for equality comparison."""
 
@@ -717,4 +749,117 @@ class TestEquality:
         acc = build_accumulator(hashes[:8])
         assert (acc == "not an accumulator") is False
         assert (acc == 42) is False
-        assert (acc == None) is False
+        assert (acc == None) is False  # noqa: E711
+
+
+class TestHeaderSegmentConsistency:
+    """sha256d(raw header) must equal the pinned header_hashes."""
+
+    def test_headers_match_hashes(self, vectors, hashes):
+        headers = vectors["header_segments"]["first_16"]["headers"]
+        assert len(headers) == len(hashes)
+        for i, h in enumerate(headers):
+            assert leaf_hash(bytes.fromhex(h)) == hashes[i], f"height {i}"
+
+
+class TestRightEdgePadding:
+    """v1.1.0 right-edge padding duplicate checks."""
+
+    def test_truncated_leaf_count(self, vectors, hashes):
+        cve = vectors["cve_2012_2459"]
+        tc = cve["right_edge_cases"]["truncated_leaf_count"]
+        tv = vectors["electrum_proofs"][tc["proof_key"]]
+        branch = [hex_to_hash_reversed(h) for h in tv["branch"]]
+        assert verify_proof_to_root_for_count(
+            tc["claimed_leaf_count"],
+            hex_to_hash_reversed(cve["root"]),
+            tv["height"], hashes[tv["height"]], branch
+        ) is False
+
+    def test_corrupted_bootstrap_duplicates(self, vectors, hashes):
+        cases = vectors["cve_2012_2459"]["right_edge_cases"]
+        for key in ("corrupted_bootstrap_odd", "corrupted_bootstrap_even"):
+            cc = cases[key]
+            tv = vectors["electrum_proofs"][cc["proof_key"]]
+            branch = [hex_to_hash_reversed(h) for h in tv["branch"]]
+            branch[cc["corrupt_sibling_index"]] = \
+                hex_to_hash_reversed(cc["replacement_hash"])
+            n = tv["cp_height"] + 1
+            assert MMRAccumulator.bootstrap_from_proof(
+                n, hashes[n - 1], branch) is None, key
+
+    def test_positive_controls(self, vectors, hashes):
+        cases = vectors["cve_2012_2459"]["right_edge_cases"]
+        for key in cases["positive_controls"]:
+            tv = vectors["electrum_proofs"][key]
+            branch = [hex_to_hash_reversed(h) for h in tv["branch"]]
+            n = tv["cp_height"] + 1
+            acc = build_accumulator(hashes[:n])
+            assert acc.verify_proof_to_root(
+                tv["height"], hashes[tv["height"]], branch) is True, key
+            boot = MMRAccumulator.bootstrap_from_proof(
+                n, hashes[n - 1], branch)
+            if tv["height"] == n - 1:
+                assert boot is not None and boot == acc, key
+            else:
+                assert boot is None, key
+
+
+class TestBootstrapAdditionalProofs:
+    """Genesis and power-of-two bootstrap vectors (replaces the stub)."""
+
+    def test_genesis(self, vectors):
+        tv = vectors["electrum_proofs"]["proof_0_0"]
+        acc = MMRAccumulator.bootstrap_from_proof(
+            1, leaf_hash(bytes.fromhex(tv["header"])), [])
+        assert acc is not None
+        assert acc.get_root() == hex_to_hash_reversed(tv["root"])
+
+    def test_power_of_two(self, vectors, hashes):
+        tv = vectors["electrum_proofs"]["proof_7_7"]
+        branch = [hex_to_hash_reversed(h) for h in tv["branch"]]
+        n = tv["cp_height"] + 1
+        acc = MMRAccumulator.bootstrap_from_proof(n, hashes[n - 1], branch)
+        assert acc is not None
+        assert acc.peak_count == 1
+        assert acc == build_accumulator(hashes[:n])
+        assert acc.get_root() == hex_to_hash_reversed(tv["root"])
+
+
+class TestHighCpProofs:
+    """Bootstrap at 1000 leaves; mirrors C++ test_high_cp_proofs."""
+
+    def test_cp999(self, vectors):
+        p999 = vectors["electrum_proofs"]["proof_999_999"]
+        p252 = vectors["electrum_proofs"]["proof_999_252"]
+        assert p999["root"] == p252["root"]
+
+        n = p999["cp_height"] + 1
+        leaf999 = leaf_hash(bytes.fromhex(p999["header"]))
+        b999 = [hex_to_hash_reversed(h) for h in p999["branch"]]
+        root999 = hex_to_hash_reversed(p999["root"])
+
+        acc = MMRAccumulator.bootstrap_from_proof(n, leaf999, b999)
+        assert acc is not None
+        assert acc.peak_count == 6  # heights 9,8,7,6,5,3
+        assert acc.get_root() == root999
+        assert acc.verify_proof_to_root(n - 1, leaf999, b999) is True
+
+        h252 = p252["height"]
+        leaf252 = leaf_hash(bytes.fromhex(p252["header"]))
+        b252 = [hex_to_hash_reversed(h) for h in p252["branch"]]
+        assert acc.verify_proof_to_root(h252, leaf252, b252) is True
+
+        mh = _bit_width(h252 ^ n) - 1
+        assert acc.verify_proof_to_peak(h252, leaf252, b252[:mh]) is True
+        assert acc.peaks[0] == b999[-1]
+
+        # Negatives.
+        assert acc.verify_proof_to_root(h252, leaf252, b252[:-1]) is False
+        assert acc.verify_proof_to_root(n, leaf252, b252) is False
+        assert MMRAccumulator.bootstrap_from_proof(n, leaf252, b252) is None
+        corrupt = list(b999)
+        corrupt[3] = ZERO_HASH  # first bagging duplicate (height 3 -> 4)
+        assert MMRAccumulator.bootstrap_from_proof(n, leaf999, corrupt) is None
+        assert verify_proof_to_root_for_count(
+            h252 + 1, root999, h252, leaf252, b252) is False

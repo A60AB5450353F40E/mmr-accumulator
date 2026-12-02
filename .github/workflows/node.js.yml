@@ -5,12 +5,14 @@ on:
     branches: [ "master" ]
     paths:
       - 'ts/**'
-      - '.github/workflows/nodejs.yml'
+      - 'test_vectors/**'
+      - '.github/workflows/node.js.yml'
   pull_request:
     branches: [ "master" ]
     paths:
       - 'ts/**'
-      - '.github/workflows/nodejs.yml'
+      - 'test_vectors/**'
+      - '.github/workflows/node.js.yml'
 
 jobs:
   build:
@@ -22,7 +24,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x]
 
     steps:
     - uses: actions/checkout@v4

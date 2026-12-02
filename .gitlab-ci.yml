@@ -9,17 +9,13 @@ stages:
   rules:
     - changes:
         - ts/**/*
+        - test_vectors/**/*
         - .gitlab-ci.yml
   before_script:
     - cd ts
     - npm ci
   script:
     - npm test
-
-ts-node-20:
-  extends: .ts-template
-  variables:
-    NODE_VERSION: "20"
 
 ts-node-22:
   extends: .ts-template
@@ -33,6 +29,7 @@ ts-node-22:
   rules:
     - changes:
         - python/**/*
+        - test_vectors/**/*
         - .gitlab-ci.yml
   before_script:
     - cd python

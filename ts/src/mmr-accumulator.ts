@@ -45,8 +45,8 @@
  * called with trusted/validated data.
  *
  * Functions that verify untrusted proofs (`verifyProofToPeak`, `verifyProofToRoot`,
- * `bootstrapFromProof`) return `false` or `null` on invalid input, as they must
- * handle adversarial data gracefully without throwing.
+ * `verifyProofToRootForCount`, `bootstrapFromProof`) return `false` or `null` on
+ * invalid input, as they must handle adversarial data gracefully without throwing.
  */
 
 import { hash256 } from "@bitauth/libauth";
@@ -577,6 +577,13 @@ export function verifyProofToPeak(
  * The proof length is always bitWidth(leafCount - 1), which equals the height
  * of the bagged tree. The proof is empty only when leafCount === 1.
  *
+ * Applies both CVE-2012-2459 guards: left-sibling duplicates are rejected
+ * (forged phantom positions), and at the right edge of an odd-width level
+ * the right sibling must be a bagging duplicate of the current hash
+ * (rejects truncated-count and malformed-padding proofs before any root
+ * comparison). Delegates to verifyProofToRootForCount with the state's own
+ * count and root.
+ *
  * Returns false (rather than throwing) for invalid inputs, as this function
  * is designed to handle untrusted proof data.
  *
@@ -597,8 +604,46 @@ export function verifyProofToRoot(
     leafHash: Uint8Array,
     siblings: readonly Uint8Array[]
 ): boolean {
-    // Input validation
-    if (leafHash.length !== 32) {
+    return verifyProofToRootForCount(
+        state.leafCount, getRoot(state), leafIndex, leafHash, siblings
+    );
+}
+
+/**
+ * Verify an inclusion proof against an explicit leaf count and trusted root.
+ *
+ * Same algorithm as verifyProofToRoot, but the commitment is a
+ * (leafCount, trustedRoot) pair instead of accumulator state — for clients
+ * holding only a checkpoint root or verifying a server-supplied target
+ * (P2P/RPC) rather than a full accumulator.
+ *
+ * Applies both CVE-2012-2459 guards: left-sibling duplicates are rejected
+ * (forged phantom positions), and at the right edge of an odd-width level
+ * the right sibling must be a bagging duplicate of the current hash
+ * (rejects truncated-count and malformed-padding proofs before any root
+ * comparison).
+ *
+ * Returns false (rather than throwing) for invalid inputs, as this function
+ * is designed to handle untrusted proof data.
+ *
+ * @param leafCount - Total number of leaves committed by trustedRoot.
+ * @param trustedRoot - The 32-byte trusted Merkle root.
+ * @param leafIndex - Position of the leaf being proven (0-indexed).
+ * @param leafHash - The 32-byte leaf hash being proven.
+ * @param siblings - Sibling hashes from leaf level upward to root.
+ * @returns true if the computed path matches trustedRoot.
+ * @example
+ * const isValid = verifyProofToRootForCount(1000n, checkpointRoot, 252n, leafHash, siblings);
+ */
+export function verifyProofToRootForCount(
+    leafCount: bigint,
+    trustedRoot: Uint8Array,
+    leafIndex: bigint,
+    leafHash: Uint8Array,
+    siblings: readonly Uint8Array[]
+): boolean {
+    // Input validation.
+    if (trustedRoot.length !== 32 || leafHash.length !== 32) {
         return false;
     }
     for (const sibling of siblings) {
@@ -607,43 +652,50 @@ export function verifyProofToRoot(
         }
     }
 
-    // Malformed proof check.
-    if (leafIndex < 0n || leafIndex >= state.leafCount) {
+    // Malformed proof checks. The uint64 range guard keeps the bit
+    // helpers below from throwing on adversarial counts.
+    if (leafCount <= 0n || leafCount >= 1n << 64n) {
+        return false;
+    }
+    if (leafIndex < 0n || leafIndex >= leafCount) {
         return false;
     }
 
-    // Malformed proof check && trivial verification if well formed.
-    if (state.leafCount === 1n) {
-        return siblings.length === 0 && hashEquals(leafHash, state.peaks[0]);
+    // Trivial verification if well formed.
+    if (leafCount === 1n) {
+        return siblings.length === 0 && hashEquals(leafHash, trustedRoot);
     }
 
     // Malformed proof check.
-    const expectedLength = bitWidth(state.leafCount - 1n);
+    const expectedLength = bitWidth(leafCount - 1n);
     if (siblings.length !== expectedLength) {
         return false;
     }
 
-    // Compute path to root with CVE-2012-2459 protection.
-    // The attack exploits bagging ambiguity: multiple MMR states can produce
-    // the same root, allowing forged proofs for phantom positions. We detect
-    // this by rejecting left-sibling duplicates, which only occur in forged
-    // proofs (legitimate duplicates from bagging appear as right siblings).
+    // Compute path to root with CVE-2012-2459 protection: reject
+    // left-sibling duplicates, and require right-edge unpaired nodes to
+    // duplicate themselves.
     let current: Uint8Array = Uint8Array.from(leafHash);
     let idx = leafIndex;
+    let width = leafCount;
 
     for (const sibling of siblings) {
-        if ((idx & 1n) === 1n && hashEquals(sibling, current)) {
-            return false;
-        }
         if ((idx & 1n) === 1n) {
+            if (hashEquals(sibling, current)) {
+                return false;
+            }
             current = merge(sibling, current);
         } else {
+            if (idx === width - 1n && !hashEquals(sibling, current)) {
+                return false;
+            }
             current = merge(current, sibling);
         }
         idx >>= 1n;
+        width = (width >> 1n) + (width & 1n);
     }
 
-    return hashEquals(current, getRoot(state));
+    return hashEquals(current, trustedRoot);
 }
 
 // ============================================================================
@@ -655,6 +707,14 @@ export function verifyProofToRoot(
  *
  * The proof contains all MMR peaks as siblings along the path, interleaved
  * with duplicates from the bagging process.
+ *
+ * The proof MUST be for the last leaf (index leafCount - 1n); on that path
+ * every right sibling is a bagging duplicate. Both CVE-2012-2459 guards are
+ * enforced along the whole path, since leafCount is untrusted: left siblings
+ * must differ from the computed hash, and right siblings must equal it.
+ * Do not use this as a general proof verifier; use verifyProofToRoot for
+ * arbitrary leaves. The caller MUST compare getRoot() of the result against
+ * a trusted root before adopting the state.
  *
  * Returns null (rather than throwing) for invalid proofs, as this function
  * is designed to handle untrusted proof data.
@@ -702,6 +762,11 @@ export function bootstrapFromProof(
         }
     }
 
+    // Malformed input check; also keeps bit helpers from throwing.
+    if (leafCount < 0n || leafCount >= 1n << 64n) {
+        return null;
+    }
+
     // Edge case.
     if (leafCount === 0n) {
         if (siblings.length !== 0) {
@@ -746,16 +811,23 @@ export function bootstrapFromProof(
 
         // Advance through proof to reach peak height.
         while (currentHeight < peakHeight) {
-            const sibling = siblings[proofIdx];
-
-            // CVE-2012-2459 (proof-to-peak segment).
-            if ((idx & 1n) === 1n && hashEquals(sibling, computed)) {
+            if (proofIdx >= siblings.length) {
                 return null;
             }
+            const sibling = siblings[proofIdx];
 
+            // CVE-2012-2459: left siblings must differ; right siblings
+            // on the last-leaf path are bagging duplicates and must
+            // equal computed.
             if ((idx & 1n) === 1n) {
+                if (hashEquals(sibling, computed)) {
+                    return null;
+                }
                 computed = merge(sibling, computed);
             } else {
+                if (!hashEquals(sibling, computed)) {
+                    return null;
+                }
                 computed = merge(computed, sibling);
             }
             idx >>= 1n;
@@ -772,14 +844,16 @@ export function bootstrapFromProof(
             // Next sibling in proof is this peak.
             peaks[peakIdx] = Uint8Array.from(siblings[proofIdx]);
 
-            // CVE-2012-2459 (proof-to-root segment).
-            if ((idx & 1n) === 1n && hashEquals(siblings[proofIdx], computed)) {
-                return null;
-            }
-
+            // CVE-2012-2459 (proof-to-root segment), same guards.
             if ((idx & 1n) === 1n) {
+                if (hashEquals(siblings[proofIdx], computed)) {
+                    return null;
+                }
                 computed = merge(siblings[proofIdx], computed);
             } else {
+                if (!hashEquals(siblings[proofIdx], computed)) {
+                    return null;
+                }
                 computed = merge(computed, siblings[proofIdx]);
             }
             idx >>= 1n;
@@ -791,6 +865,12 @@ export function bootstrapFromProof(
         }
 
         remaining &= remaining - 1n;
+    }
+
+    // Defensive: exact-length pre-check makes this unreachable, but
+    // mirror the reference implementation's final consumption check.
+    if (proofIdx !== siblings.length) {
+        return null;
     }
 
     return { leafCount, peaks };

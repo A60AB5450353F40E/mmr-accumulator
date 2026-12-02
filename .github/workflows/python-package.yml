@@ -5,12 +5,14 @@ on:
     branches: [ "master" ]
     paths:
       - 'python/**'
-      - '.github/workflows/python.yml'
+      - 'test_vectors/**'
+      - '.github/workflows/python-package.yml'
   pull_request:
     branches: [ "master" ]
     paths:
       - 'python/**'
-      - '.github/workflows/python.yml'
+      - 'test_vectors/**'
+      - '.github/workflows/python-package.yml'
 
 jobs:
   build:

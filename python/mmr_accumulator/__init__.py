@@ -11,17 +11,21 @@ extension operations.
 
 Example usage::
 
-    >>> from mmr_accumulator import MMRAccumulator
+    >>> from mmr_accumulator import MMRAccumulator, leaf_hash
     >>> acc = MMRAccumulator()
-    >>> acc.extend(block_hash)
+    >>> acc.extend(leaf_hash(header))  # header: raw 80-byte block header
     >>> root = acc.get_root()
-    >>> acc.verify_proof_to_root(leaf_index, leaf_hash, siblings)
+    >>> acc.verify_proof_to_root(leaf_index, leaf_hash(header), siblings)
     True
 """
 
-from .mmr_accumulator import MMRAccumulator
+from .mmr_accumulator import (
+    MMRAccumulator,
+    leaf_hash,
+    verify_proof_to_root_for_count,
+)
 
-__all__ = ['MMRAccumulator']
+__all__ = ['MMRAccumulator', 'leaf_hash', 'verify_proof_to_root_for_count']
 
-__version__ = '1.1.1'
+__version__ = '1.2.0'
 __author__ = 'bitcoincashautist'

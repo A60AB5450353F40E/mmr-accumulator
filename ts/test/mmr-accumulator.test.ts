@@ -8,44 +8,15 @@
  * MMRAccumulator Test Suite
  *
  * Test vectors are loaded from ../../test_vectors/mmr_test_vectors.json
+ * (vendored from the CHIP repo; unknown format versions are rejected).
  *
- * MMRAccumulator (client-side):
- *   - create: rewind, bootstrap_from_last_leaf, test_cve_2012_2459
- *   - empty/clear: accumulator_empty, accumulator_clear
- *   - extend: root_matches_merkle, two_peaks, rewind, bootstrap_from_last_leaf,
- *             single_leaf, accumulator_clear, test_cve_2012_2459
- *   - getRoot: accumulator_empty, root_matches_merkle, root_is_peak_power_of_two,
- *              two_peaks, bootstrap_from_last_leaf, bootstrap_from_proof,
- *              bootstrap_from_proof_edge_cases, single_leaf, accumulator_clear,
- *              test_cve_2012_2459
- *   - peaks: accumulator_empty, root_is_peak_power_of_two, two_peaks, rewind,
- *            bootstrap_from_proof, bootstrap_from_proof_edge_cases, single_leaf,
- *            accumulator_clear, test_cve_2012_2459
- *   - leafCount: accumulator_empty, root_matches_merkle, two_peaks, rewind, single_leaf,
- *                bootstrap_from_proof, bootstrap_from_proof_edge_cases, accumulator_clear,
- *                test_cve_2012_2459
- *   - peakCount: accumulator_empty, single_leaf, bootstrap_from_proof_edge_cases,
- *                accumulator_clear
- *   - isEmpty: accumulator_empty, accumulator_clear, bootstrap_from_proof_edge_cases
- *   - verifyProofToPeak: accumulator_empty, proof_to_peak, single_leaf,
- *                        verify_proof_out_of_bounds, verify_proof_wrong_sibling_count,
- *                        test_cve_2012_2459
- *   - verifyProofToRoot: accumulator_empty, proof_to_root, single_leaf,
- *                        verify_proof_out_of_bounds, verify_proof_wrong_sibling_count,
- *                        test_cve_2012_2459
- *   - bootstrapFromProof: bootstrap_from_proof, bootstrap_from_proof_edge_cases,
- *                         test_cve_2012_2459
- *   - stateEquals: rewind, bootstrap_from_proof, bootstrap_from_proof_edge_cases,
- *                  test_cve_2012_2459
- *   - Rewind pattern: rewind
- *
- * Error handling:
- *   - Out of bounds leaf_index: accumulator_empty, verify_proof_out_of_bounds
- *   - Wrong proof length: verify_proof_wrong_sibling_count, bootstrap_from_proof_edge_cases
- *   - Invalid proof for leaf_count: bootstrap_from_proof_edge_cases
- *
- * Security:
- *   - CVE-2012-2459 (duplicate subtree attack): test_cve_2012_2459
+ * Coverage groups: accumulator_empty, single_leaf, root_matches_merkle,
+ * root_is_peak_power_of_two, two_peaks, rewind, proof_to_root, proof_to_peak,
+ * bootstrap_from_last_leaf, bootstrap_from_proof, bootstrap_from_proof_edge_cases,
+ * accumulator_clear, verify_proof_out_of_bounds, verify_proof_wrong_sibling_count,
+ * test_cve_2012_2459, clone, batchExtend, input validation, negative leaf index,
+ * header_segment_consistency, right_edge_padding, bootstrap_additional_proofs,
+ * high_cp_proofs.
  */
 
 import { describe, it, before } from "node:test";
@@ -64,8 +35,10 @@ import {
     batchExtend,
     build,
     getRoot,
+    leaf,
     verifyProofToPeak,
     verifyProofToRoot,
+    verifyProofToRootForCount,
     bootstrapFromProof,
     stateEquals,
     hashEquals,
@@ -88,6 +61,7 @@ interface HeaderSegment {
     description: string;
     start_height: number;
     header_hashes: string[];
+    headers?: string[];
 }
 
 interface ElectrumProof {
@@ -104,15 +78,37 @@ interface ForgedMapping {
     proof_key: string;
 }
 
+interface CorruptedBootstrap {
+    description: string;
+    proof_key: string;
+    corrupt_sibling_index: number;
+    replacement_hash: string;
+}
+
+interface RightEdgeCases {
+    description: string;
+    truncated_leaf_count: {
+        description: string;
+        proof_key: string;
+        claimed_leaf_count: number;
+        reject_at_level: number;
+    };
+    corrupted_bootstrap_odd: CorruptedBootstrap;
+    corrupted_bootstrap_even: CorruptedBootstrap;
+    positive_controls: string[];
+}
+
 interface CVEData {
     description: string;
     real_leaf_count: number;
     forged_leaf_count: number;
     root: string;
     forged_proof_mappings: ForgedMapping[];
+    right_edge_cases: RightEdgeCases;
 }
 
 interface TestVectors {
+    version: number;
     blocks: Record<string, BlockVector>;
     header_segments: Record<string, HeaderSegment>;
     electrum_proofs: Record<string, ElectrumProof>;
@@ -133,6 +129,9 @@ let forgedHashes: Uint8Array[];
 function loadTestVectors(): void {
     const json = readFileSync(vectorsPath, "utf-8");
     vectors = JSON.parse(json) as TestVectors;
+    if (vectors.version !== 1) {
+        throw new Error(`unknown vector format version ${vectors.version}`);
+    }
     hashes = vectors.header_segments.first_16.header_hashes.map(hexToHashReversed);
     forgedHashes = vectors.header_segments.first_16_forged.header_hashes.map(hexToHashReversed);
 }
@@ -142,6 +141,10 @@ function loadTestVectors(): void {
 // ============================================================================
 
 const ZERO_HASH = new Uint8Array(32);
+
+function headerBytes(hex: string): Uint8Array {
+    return new Uint8Array(Buffer.from(hex, "hex"));
+}
 
 function arraysEqual(a: readonly Uint8Array[], b: readonly Uint8Array[]): boolean {
     if (a.length !== b.length) return false;
@@ -510,6 +513,9 @@ describe("MMRAccumulator", () => {
 
             // leaf_count=1 shouldn't have proof
             assert.equal(bootstrapFromProof(1n, hashes[0], [hashes[1]]), null);
+
+            // Negative count must return null, not throw
+            assert.equal(bootstrapFromProof(-1n, hashes[0], []), null);
         });
 
         it("should reject wrong proof length", () => {
@@ -521,24 +527,6 @@ describe("MMRAccumulator", () => {
 
             const longProof = [...branch, ZERO_HASH];
             assert.equal(bootstrapFromProof(11n, hashes[10], longProof), null);
-        });
-
-        it("should handle power of two (8 leaves)", () => {
-            // For 8 leaves, proof for leaf 7 has 3 siblings
-            // We need to construct the proof manually since we don't have server-side MMR
-            // Use the fact that proof_10_8 contains the proof path for index 8 in 11-leaf tree
-            // which shares structure with index 0 in an 8-leaf subtree
-
-            // Actually, let's just verify bootstrap works with a known-good proof
-            // by building and using the accumulator directly
-            const acc8 = build(hashes.slice(0, 8));
-            assert.equal(acc8.leafCount, 8n);
-            assert.equal(peakCount(acc8), 1);
-
-            // The proof for last leaf (index 7) in 8-leaf tree needs 3 siblings
-            // Since we can't generate proofs without server MMR, we verify the structure
-            assert.equal(acc8.peaks.length, 1);
-            assert.equal(hashEquals(acc8.peaks[0], getRoot(acc8)), true);
         });
     });
 
@@ -660,6 +648,21 @@ describe("MMRAccumulator", () => {
                     ),
                     false,
                     `forged proof for index ${mapping.forged_index} should be rejected`
+                );
+
+                // Rejection must come from the CVE guard itself: verify
+                // against the forged leaf count + shared CVE root, where
+                // root comparison alone would accept.
+                assert.equal(
+                    verifyProofToRootForCount(
+                        BigInt(cve.forged_leaf_count),
+                        expectedRoot,
+                        BigInt(mapping.forged_index),
+                        forgedHashes[mapping.forged_index],
+                        forgedProof
+                    ),
+                    false,
+                    `forged index ${mapping.forged_index} vs CVE root`
                 );
 
                 // Legitimate proof for real index should pass
@@ -784,6 +787,156 @@ describe("MMRAccumulator", () => {
             const acc = build(hashes.slice(0, 8));
             assert.equal(verifyProofToPeak(acc, -1n, hashes[0], []), false);
             assert.equal(verifyProofToRoot(acc, -1n, hashes[0], []), false);
+        });
+    });
+
+    describe("header_segment_consistency", () => {
+        it("sha256d(raw header) should equal the pinned header hashes", () => {
+            const headers = vectors.header_segments.first_16.headers!;
+            assert.equal(headers.length, hashes.length);
+            for (let i = 0; i < headers.length; i++) {
+                assert.equal(
+                    hashEquals(leaf(headerBytes(headers[i])), hashes[i]),
+                    true,
+                    `height ${i}`
+                );
+            }
+        });
+    });
+
+    describe("right_edge_padding", () => {
+        it("should reject truncated leaf count at the right edge", () => {
+            const cve = vectors.cve_2012_2459;
+            const tc = cve.right_edge_cases.truncated_leaf_count;
+            const tv = vectors.electrum_proofs[tc.proof_key];
+            const branch = tv.branch.map(hexToHashReversed);
+            assert.equal(
+                verifyProofToRootForCount(
+                    BigInt(tc.claimed_leaf_count),
+                    hexToHashReversed(cve.root),
+                    BigInt(tv.height),
+                    hashes[tv.height],
+                    branch
+                ),
+                false
+            );
+        });
+
+        it("should reject corrupted bootstrap duplicates", () => {
+            const cases = vectors.cve_2012_2459.right_edge_cases;
+            for (const cc of [
+                cases.corrupted_bootstrap_odd,
+                cases.corrupted_bootstrap_even,
+            ]) {
+                const tv = vectors.electrum_proofs[cc.proof_key];
+                const branch = tv.branch.map(hexToHashReversed);
+                branch[cc.corrupt_sibling_index] =
+                    hexToHashReversed(cc.replacement_hash);
+                const n = BigInt(tv.cp_height + 1);
+                assert.equal(
+                    bootstrapFromProof(n, hashes[Number(n) - 1], branch),
+                    null,
+                    cc.proof_key
+                );
+            }
+        });
+
+        it("positive controls should verify and bootstrap", () => {
+            const cases = vectors.cve_2012_2459.right_edge_cases;
+            for (const key of cases.positive_controls) {
+                const tv = vectors.electrum_proofs[key];
+                const branch = tv.branch.map(hexToHashReversed);
+                const n = BigInt(tv.cp_height + 1);
+                const acc = build(hashes.slice(0, Number(n)));
+                assert.equal(
+                    verifyProofToRoot(acc, BigInt(tv.height),
+                        hashes[tv.height], branch),
+                    true,
+                    key
+                );
+                const boot = bootstrapFromProof(
+                    n, hashes[Number(n) - 1], branch);
+                if (BigInt(tv.height) === n - 1n) {
+                    assert.notEqual(boot, null, key);
+                    assert.equal(stateEquals(boot!, acc), true, key);
+                } else {
+                    assert.equal(boot, null, key);
+                }
+            }
+        });
+    });
+
+    describe("bootstrap_additional_proofs", () => {
+        it("should bootstrap from genesis (single leaf)", () => {
+            const tv = vectors.electrum_proofs.proof_0_0;
+            const acc = bootstrapFromProof(
+                1n, leaf(headerBytes(tv.header)), []);
+            assert.notEqual(acc, null);
+            assert.equal(
+                hashEquals(getRoot(acc!), hexToHashReversed(tv.root)), true);
+        });
+
+        it("should bootstrap at power of two (8 leaves)", () => {
+            const tv = vectors.electrum_proofs.proof_7_7;
+            const branch = tv.branch.map(hexToHashReversed);
+            const n = BigInt(tv.cp_height + 1);
+            const acc = bootstrapFromProof(n, hashes[Number(n) - 1], branch);
+            assert.notEqual(acc, null);
+            assert.equal(peakCount(acc!), 1);
+            assert.equal(
+                stateEquals(acc!, build(hashes.slice(0, Number(n)))), true);
+            assert.equal(
+                hashEquals(getRoot(acc!), hexToHashReversed(tv.root)), true);
+        });
+    });
+
+    describe("high_cp_proofs", () => {
+        it("should bootstrap at 1000 leaves and verify cp999 proofs", () => {
+            const p999 = vectors.electrum_proofs.proof_999_999;
+            const p252 = vectors.electrum_proofs.proof_999_252;
+            assert.equal(p999.root, p252.root);
+
+            const n = BigInt(p999.cp_height + 1);
+            const leaf999 = leaf(headerBytes(p999.header));
+            const b999 = p999.branch.map(hexToHashReversed);
+            const root999 = hexToHashReversed(p999.root);
+
+            const acc = bootstrapFromProof(n, leaf999, b999);
+            assert.notEqual(acc, null);
+            assert.equal(peakCount(acc!), 6); // heights 9,8,7,6,5,3
+            assert.equal(hashEquals(getRoot(acc!), root999), true);
+            assert.equal(
+                verifyProofToRoot(acc!, n - 1n, leaf999, b999), true);
+
+            const h252 = BigInt(p252.height);
+            const leaf252 = leaf(headerBytes(p252.header));
+            const b252 = p252.branch.map(hexToHashReversed);
+            assert.equal(
+                verifyProofToRoot(acc!, h252, leaf252, b252), true);
+
+            const mh = bitWidth(h252 ^ n) - 1;
+            assert.equal(
+                verifyProofToPeak(acc!, h252, leaf252, b252.slice(0, mh)),
+                true
+            );
+            assert.equal(hashEquals(acc!.peaks[0], b999[b999.length - 1]),
+                true);
+
+            // Negatives.
+            assert.equal(
+                verifyProofToRoot(acc!, h252, leaf252, b252.slice(0, -1)),
+                false
+            );
+            assert.equal(verifyProofToRoot(acc!, n, leaf252, b252), false);
+            assert.equal(bootstrapFromProof(n, leaf252, b252), null);
+            const corrupt = [...b999];
+            corrupt[3] = ZERO_HASH; // first bagging dup (height 3 -> 4)
+            assert.equal(bootstrapFromProof(n, leaf999, corrupt), null);
+            assert.equal(
+                verifyProofToRootForCount(
+                    h252 + 1n, root999, h252, leaf252, b252),
+                false
+            );
         });
     });
 });
