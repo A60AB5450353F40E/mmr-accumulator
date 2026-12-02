@@ -43,6 +43,7 @@ import {
     stateEquals,
     hashEquals,
     hashToHexReversed,
+    hexToHash,
     hexToHashReversed,
     bitWidth,
 } from "../src/mmr-accumulator.js";
@@ -143,6 +144,9 @@ function loadTestVectors(): void {
 const ZERO_HASH = new Uint8Array(32);
 
 function headerBytes(hex: string): Uint8Array {
+    if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+        throw new Error("invalid header hex");
+    }
     return new Uint8Array(Buffer.from(hex, "hex"));
 }
 
@@ -779,6 +783,20 @@ describe("MMRAccumulator", () => {
         it("should throw on invalid input to extend", () => {
             const acc = empty();
             assert.throws(() => extend(acc, new Uint8Array(31)), /32 bytes/);
+        });
+
+        it("should reject non-hex characters in hex conversion utilities", () => {
+            const badHex = "zz" + "0".repeat(62);
+            assert.throws(() => hexToHash(badHex), /non-hex/);
+            assert.throws(() => hexToHashReversed(badHex), /non-hex/);
+            assert.throws(() => hexToHash("0".repeat(63)), /64 characters/);
+            assert.throws(() => hexToHashReversed("0".repeat(65)), /64 characters/);
+            // Mixed case is valid and case-insensitive.
+            const mixed = "aB".repeat(32);
+            assert.equal(
+                hashEquals(hexToHash(mixed), hexToHash(mixed.toLowerCase())),
+                true
+            );
         });
     });
 

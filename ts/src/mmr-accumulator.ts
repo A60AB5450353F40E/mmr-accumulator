@@ -964,13 +964,17 @@ export function hashToHex(hash: Uint8Array): string {
  * Convert a hex string to a hash.
  * @param hex - The 64-character hex string.
  * @returns The 32-byte hash.
- * @throws Error if the hex string is not exactly 64 characters.
+ * @throws Error if the hex string is not exactly 64 characters or contains non-hex characters.
  * @example
- * const hash = hexToHash("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
+ * // Genesis block hash, internal byte order.
+ * const hash = hexToHash("6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000");
  */
 export function hexToHash(hex: string): Uint8Array {
     if (hex.length !== 64) {
         throw new Error(`hex string must be 64 characters, got ${hex.length}`);
+    }
+    if (!/^[0-9a-fA-F]*$/.test(hex)) {
+        throw new Error("hex string contains non-hex characters");
     }
     const hash = new Uint8Array(32);
     for (let i = 0; i < 32; i++) {
@@ -984,10 +988,19 @@ export function hexToHash(hex: string): Uint8Array {
  * Bitcoin displays hashes in big-endian (reversed) but stores them little-endian.
  * @param hex - The 64-character hex string in display order.
  * @returns The 32-byte hash in internal byte order.
+ * @throws Error if the hex string is not exactly 64 characters or contains non-hex characters.
+ * @example
+ * // Genesis block hash, display order (as shown by RPC / explorers).
+ * const hash = hexToHashReversed("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
+ * // Both forms yield identical bytes:
+ * // hashEquals(hexToHash("6fe28c0a..."), hexToHashReversed("00000000...")) === true
  */
 export function hexToHashReversed(hex: string): Uint8Array {
     if (hex.length !== 64) {
         throw new Error(`hex string must be 64 characters, got ${hex.length}`);
+    }
+    if (!/^[0-9a-fA-F]*$/.test(hex)) {
+        throw new Error("hex string contains non-hex characters");
     }
     const hash = new Uint8Array(32);
     for (let i = 0; i < 32; i++) {

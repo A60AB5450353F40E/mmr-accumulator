@@ -44,6 +44,12 @@ Error handling:
 
 Security:
   - CVE-2012-2459 (duplicate subtree attack): test_cve_2012_2459
+
+CHIP v1.1.0 sync coverage groups:
+  - header_segment_consistency: TestHeaderSegmentConsistency
+  - right_edge_padding: TestRightEdgePadding
+  - bootstrap_additional_proofs (genesis, power-of-two): TestBootstrapAdditionalProofs
+  - high_cp_proofs (1000 leaves): TestHighCpProofs
 """
 
 import json

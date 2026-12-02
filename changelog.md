@@ -14,6 +14,8 @@ Release log for both client libraries. Each library versions independently; entr
 - ts: uint64 range guards in verifyProofToRootForCount and bootstrapFromProof; negative leafCount in bootstrap now returns null instead of throwing (latent bug fixed).
 - shared: CI change filters include test_vectors/** (vectors-only commits previously ran no tests); workflow self-references fixed; node-20 CI jobs dropped to match ts engines >=22; package-lock re-synced.
 - shared: readme rewritten — two-check CVE paragraph, new operations, coverage table, manual vendoring procedure, byte-order conventions, links pinned to the v1.1.0 tag.
+- ts: hexToHash / hexToHashReversed now reject non-hex characters instead of silently producing zero bytes (trust-boundary hardening; verifiers unchanged).
+- shared: GitHub python-3.8/3.9 CI jobs pinned to ubuntu-22.04 (setup-python has no builds for these EOL versions on the newer ubuntu-latest image); support floor unchanged, GitLab unaffected (Docker images).
 
 ## 2026-04-01 — proof-to-peak optimization (unreleased)
 
